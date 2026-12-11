@@ -1,7 +1,7 @@
 {
   "officialRuntime": {
     "package": "@xai-official/grok",
-    "version": "1.0.104",
+    "version": "1.0.106",
     "minimumSupportedVersion": "1.0.34"
   },
   "privateWireContract": {
