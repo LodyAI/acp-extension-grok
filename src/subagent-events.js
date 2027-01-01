@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 
 import { LODY_SUBAGENT_EVENT_METHOD, isLodySubagentOutput } from 'acp-extension-core';
+import { mergeLodyMeta, optionalNonnegativeNumber } from './wire.js';
 
 /** Native parent/child identities, scoped to this connection's admitted root sessions. */
 export class GrokSubagentEvents {
@@ -101,12 +102,8 @@ export class GrokSubagentEvents {
         context_usage_pct: 'contextUsagePercent',
         error_count: 'errorCount',
       })) {
-        if (
-          typeof update[native] === 'number' &&
-          Number.isFinite(update[native]) &&
-          update[native] >= 0
-        )
-          progress[normalized] = update[native];
+        const value = optionalNonnegativeNumber(update[native]);
+        if (value !== undefined) progress[normalized] = value;
       }
       if (
         Array.isArray(update.tools_used) &&
@@ -137,7 +134,18 @@ export class GrokSubagentEvents {
       }
       return output;
     }
-    const child = this.children.get(sessionId);
+    const requestingSessionId =
+      message.method === 'session/request_permission'
+        ? message.params?.toolCall?._meta?.['x.ai/requestingSessionId']
+        : undefined;
+    const childFromRequesting =
+      typeof requestingSessionId === 'string' && requestingSessionId !== sessionId
+        ? this.children.get(requestingSessionId)
+        : undefined;
+    const child =
+      childFromRequesting && childFromRequesting.root === sessionId
+        ? childFromRequesting
+        : this.children.get(sessionId);
     if (!child) return null;
     if (message.method === 'session/request_permission') {
       if (!child.live || typeof message.params?.toolCall?.toolCallId !== 'string') return null;
@@ -150,10 +158,10 @@ export class GrokSubagentEvents {
             ...message.params,
             sessionId: child.root,
             toolCall: { ...message.params.toolCall, toolCallId: this.toolId(child, id) },
-            _meta: {
-              ...message.params._meta,
-              lody: { subagentRunId: child.runId, subagentToolCallId: id },
-            },
+            _meta: mergeLodyMeta(message.params._meta, {
+              subagentRunId: child.runId,
+              subagentToolCallId: id,
+            }),
           },
         },
       ];
@@ -208,10 +216,10 @@ export class GrokSubagentEvents {
             update: {
               ...update,
               toolCallId: this.toolId(child, update.toolCallId),
-              _meta: {
-                ...update._meta,
-                lody: { subagentRunId: child.runId, subagentToolCallId: update.toolCallId },
-              },
+              _meta: mergeLodyMeta(update._meta, {
+                subagentRunId: child.runId,
+                subagentToolCallId: update.toolCallId,
+              }),
             },
           },
         });
@@ -224,5 +232,11 @@ export class GrokSubagentEvents {
 
   toolId(child, id) {
     return `subagent:${encodeURIComponent(child.runId)}:${encodeURIComponent(id)}`;
+  }
+
+  cleanupRoot(rootSessionId) {
+    for (const [childId, child] of this.children) {
+      if (child.root === rootSessionId) this.children.delete(childId);
+    }
   }
 }

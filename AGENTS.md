@@ -83,15 +83,59 @@
 - Negotiated subagent events admit children only through an owned native parent.
   Preserve attempt identities and permission policy; child progress is not usage.
   Native child replay must not create a fresh live execution.
+- Grok 1.0.116+ sends child `session/request_permission` on the root `sessionId`
+  with `toolCall._meta["x.ai/requestingSessionId"]` naming the child. Match that
+  child only when `child.root === sessionId` so foreign sessions cannot spoof it;
+  run subagent normalization before client-interaction/YOLO handling so child
+  permissions inherit root permission policy and activity tracking.
 
-## Scheduled tasks
+## Scheduled tasks & canonical tool identities
 
 - Translate only owned sessions (including pending load/resume replay). Keep
-  stable schedule IDs separate from subagent run IDs. A fire is not completion;
-  shutdown cleanup is not deletion. Preserve replay metadata.
-- Map scheduling tool identity from native `x.ai/tool`, never display titles or
-  MCP names. Keep interval input unchanged; Core's existing cron identity does
-  not authorize inventing cron timing or a next-fire timestamp.
+  stable schedule IDs separate from subagent run IDs and background task IDs.
+  A fire is not completion; shutdown cleanup is not deletion. Preserve replay metadata.
+- Map canonical tool identities (`scheduler_create`/`delete`/`list` and `image_gen`)
+  strictly from native `x.ai/tool` (`version: 1, namespace: "grok_build"`), never
+  display titles or MCP names. Keep interval input unchanged; Core's existing cron
+  identity does not authorize inventing cron timing or a next-fire timestamp.
+
+## User questions
+
+- Translate `x.ai/ask_user_question` to standard ACP form `elicitation/create`
+  only when the client advertises `elicitation.form`; otherwise pass through
+  untouched. Preserve native request id and gateway envelope (`{ result }`), and
+  never auto-answer under Always Approve/YOLO.
+- Errors, declines, and cancellation always reply `{ outcome: "cancelled" }`.
+  Custom answers (`customAnswerFor`) replace the selected option; optional notes
+  (`noteFor`) accompany answers without replacing selections.
+
+## Session activity, background tasks, compaction & goals
+
+- Emit `_lody/session/activity_update` only after observing native activity or
+  live background-task signals for an owned session, deduplicated on
+  `(state, backgroundTaskCount)`. Precedence is `requires_action` (derived from
+  the single pending client-interaction manager, never a shadow set) > `running`
+  > `idle`. YOLO auto-approvals must never flap `requires_action`.
+- Replay (`_meta.isReplay === true`) may translate historical tasks and goals,
+  but must never mutate live running task/subagent counts, open a live retry
+  activity, or emit live `_lody/session/activity_update` notifications.
+- Keep synthetic `toolCallId` namespaces disjoint: `grok-scheduled:`, `grok-bg:`,
+  `grok-compact:`, `grok-retry:`. Reuse one `toolCallId` across attempts of a
+  retry sequence and always close it on output, settlement, error, or close.
+- Consume `session_summary_generated` silently and use it one-shot to tag only a
+  matching subsequent `session_info_update` title as `generated`; never replace
+  an existing `titleSource`.
+- Advertise `goal` under `promptActions` only (not `controlActions`). Validate
+  version/action/non-empty objective and strip `_meta.lody.goalControl` before
+  forwarding `/goal ...` prompts; map `cleared` or empty goals to `goal: null`.
+
+## Session close
+
+- Clean up all per-session state only after a successful `session/close` response:
+  emit cancellation replies for pending synthesized reverse requests, flush any
+  active retry, settle deferred session response timers, and emit terminal
+  `idle / 0` activity. Never clear client-scoped `permissionModes`, and drop late
+  internal `context` responses for closed sessions.
 
 ## Session forks
 

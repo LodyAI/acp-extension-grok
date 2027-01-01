@@ -1,10 +1,22 @@
+import { GrokClientInteractionManager } from './client-interactions.js';
+import { GrokSessionEvents } from './session-events.js';
 import { GrokSessionForkBridge } from './session-fork.js';
 import { GrokSubagentEvents } from './subagent-events.js';
-import { GrokPlanReviewBridge } from './plan-review.js';
+import {
+  configOptionUpdate,
+  errorResponse,
+  logicalExtensionMethod,
+  mergeLodyMeta,
+  nonnegativeNumberOrZero,
+  optionalNonnegativeNumber,
+  sessionUpdate,
+  stripLodyMetaKey,
+  unwrapExtensionResult,
+  wireExtensionMethod,
+} from './wire.js';
 import runtimeManifest from '../runtime-manifest.json' with { type: 'json' };
 import {
   LODY_EXTENSION_METHODS,
-  LODY_TOOL_NAMES,
   LODY_PLAN_MODE_CONFIG_ID,
   createPlanModeConfigOption,
   SessionUsageAccumulator,
@@ -39,98 +51,23 @@ const INTERNAL_REQUESTS = {
 const USD_TICKS_PER_USD = 10_000_000_000;
 const MAX_TRACKED_PROMPTS = 256;
 const GROK_LODY_CAPABILITIES = {
-  tasks: { version: 1, scheduled: true },
+  tasks: { version: 1, scheduled: true, background: true },
   subagentEvents: { version: 1 },
   sessionTitle: { version: 1 },
   forkAtTurn: { version: 1 },
   usage: { version: 1 },
   rateLimits: { version: 1, query: true },
+  compaction: { version: 1 },
+  sessionActivity: { version: 1 },
+  goal: {
+    version: 1,
+    actions: ['set', 'pause', 'resume', 'clear'],
+    promptActions: ['set', 'pause', 'resume', 'clear'],
+  },
 };
 const SEVEN_DAY_WINDOW_SECONDS = 7 * 24 * 60 * 60;
 
 export const GROK_MODEL_SNAPSHOT_SETTLE_TIMEOUT_MS = 2_000;
-
-function logicalExtensionMethod(method) {
-  return typeof method === 'string' && method.startsWith('_') ? method.slice(1) : method;
-}
-
-const SCHEDULING_TOOLS = new Map([
-  ['scheduler_create', LODY_TOOL_NAMES.cronCreate],
-  ['scheduler_delete', LODY_TOOL_NAMES.cronDelete],
-  ['scheduler_list', LODY_TOOL_NAMES.cronList],
-]);
-
-/** Translate schedule ownership, not the execution/result of each fired subagent. */
-function scheduledTaskUpdate(message) {
-  const { update } = message.params;
-  const method = logicalExtensionMethod(message.method);
-  if (
-    message.method === 'session/update' &&
-    ['tool_call', 'tool_call_update'].includes(update?.sessionUpdate)
-  ) {
-    const native = update._meta?.['x.ai/tool'];
-    const toolName =
-      native?.version === 1 && native.namespace === 'grok_build'
-        ? SCHEDULING_TOOLS.get(native.name)
-        : undefined;
-    if (!toolName) return message;
-    return {
-      ...message,
-      params: {
-        ...message.params,
-        update: {
-          ...update,
-          _meta: { ...update._meta, lody: { ...update._meta?.lody, toolName } },
-        },
-      },
-    };
-  }
-  const event = update?.sessionUpdate;
-  if (
-    !['scheduled_task_created', 'scheduled_task_fired', 'scheduled_task_deleted'].includes(event) ||
-    ![`x.ai/${event}`, contract.sessionNotification].includes(method) ||
-    typeof update.task_id !== 'string' ||
-    !update.task_id.trim()
-  ) return message;
-  const deleted = event === 'scheduled_task_deleted';
-  if (!deleted && (typeof update.prompt !== 'string' || typeof update.human_schedule !== 'string'))
-    return message;
-  // Shutdown removes a UI chip, not the persisted schedule. Core has no suspended status.
-  if (deleted && update.reason === 'shutdown') return null;
-  const taskId = `grok-scheduled:${update.task_id}`;
-  const status = deleted
-    ? 'completed'
-    : event === 'scheduled_task_created' ? 'pending' : 'in_progress';
-  const task = {
-    version: 1,
-    taskId,
-    kind: 'scheduled',
-    status,
-    ...(!deleted ? { description: `${update.prompt} (${update.human_schedule})` } : {}),
-    ...(deleted
-      ? { summary: `Schedule removed (${typeof update.reason === 'string' ? update.reason : 'unknown'})` }
-      : {}),
-  };
-  return {
-    ...message,
-    method: 'session/update',
-    params: {
-      ...message.params,
-      update: {
-        sessionUpdate: 'tool_call_update',
-        toolCallId: taskId,
-        title: task.description ?? 'Scheduled task removed',
-        kind: 'other',
-        status,
-        _meta: { ...update._meta, lody: { ...update._meta?.lody, task } },
-      },
-    },
-  };
-}
-
-function wireExtensionMethod(method) {
-  return `_${method}`;
-}
 
 function extensionNotification(contractKey, params) {
   return { jsonrpc: '2.0', method: wireExtensionMethod(contract[contractKey]), params };
@@ -138,14 +75,6 @@ function extensionNotification(contractKey, params) {
 
 function lodyNotification(method, params) {
   return { jsonrpc: '2.0', method, params };
-}
-
-function optionalNonnegativeNumber(value) {
-  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined;
-}
-
-function nonnegativeNumber(value) {
-  return optionalNonnegativeNumber(value) ?? 0;
 }
 
 function optionalAmount(value) {
@@ -202,11 +131,11 @@ function rateLimitsPayload(planName, window, now = Date.now()) {
 }
 
 function normalizeUsageModel(usage, usageIsIncomplete) {
-  const inputTokens = nonnegativeNumber(usage?.inputTokens);
-  const outputTokens = nonnegativeNumber(usage?.outputTokens);
-  const cacheReadInputTokens = nonnegativeNumber(usage?.cachedReadTokens);
-  const cacheCreationInputTokens = nonnegativeNumber(usage?.cacheCreationTokens);
-  const reasoningOutputTokens = nonnegativeNumber(usage?.reasoningTokens);
+  const inputTokens = nonnegativeNumberOrZero(usage?.inputTokens);
+  const outputTokens = nonnegativeNumberOrZero(usage?.outputTokens);
+  const cacheReadInputTokens = nonnegativeNumberOrZero(usage?.cachedReadTokens);
+  const cacheCreationInputTokens = nonnegativeNumberOrZero(usage?.cacheCreationTokens);
+  const reasoningOutputTokens = nonnegativeNumberOrZero(usage?.reasoningTokens);
   const costUsdTicks = optionalNonnegativeNumber(usage?.costUsdTicks);
   const hasTrustworthyCost =
     !usageIsIncomplete && usage?.costIsPartial !== true && costUsdTicks !== undefined;
@@ -285,22 +214,10 @@ function rateLimitsNotification(billing) {
 }
 
 function contextUsageNotification(sessionId, context) {
-  const size = nonnegativeNumber(context?.total);
-  const used = nonnegativeNumber(context?.used);
+  const size = nonnegativeNumberOrZero(context?.total);
+  const used = nonnegativeNumberOrZero(context?.used);
   if (size <= 0) return undefined;
-  return {
-    jsonrpc: '2.0',
-    method: 'session/update',
-    params: {
-      sessionId,
-      update: { sessionUpdate: 'usage_update', size, used },
-    },
-  };
-}
-
-function unwrapExtensionResult(result) {
-  if (!result || typeof result !== 'object') return result;
-  return Object.prototype.hasOwnProperty.call(result, 'result') ? result.result : result;
+  return sessionUpdate(sessionId, { sessionUpdate: 'usage_update', size, used });
 }
 
 // Returns true when the prompt is new to `set` — including when Grok gave us no
@@ -313,10 +230,6 @@ function rememberPrompt(set, promptId) {
     set.delete(set.values().next().value);
   }
   return true;
-}
-
-function errorResponse(id, message) {
-  return { jsonrpc: '2.0', id, error: { code: -32602, message } };
 }
 
 function unsupportedConfigOption(id, configId) {
@@ -447,17 +360,6 @@ export function permissionNotification(clientIdentifier, mode) {
   return extensionNotification('permissionNotification', { clientIdentifier, ...mapped });
 }
 
-function stripLodySessionConfig(meta) {
-  if (!meta || typeof meta !== 'object') return meta;
-  const lody = meta.lody;
-  if (!lody || typeof lody !== 'object' || !Object.hasOwn(lody, 'sessionConfig')) return meta;
-  const { sessionConfig: _sessionConfig, ...remainingLody } = lody;
-  const { lody: _lody, ...remainingMeta } = meta;
-  return Object.keys(remainingLody).length > 0
-    ? { ...remainingMeta, lody: remainingLody }
-    : remainingMeta;
-}
-
 function readLodySessionConfigOption(meta, configId) {
   if (!meta || typeof meta !== 'object') return undefined;
   const sessionConfig = meta.lody?.sessionConfig;
@@ -488,7 +390,7 @@ function translateSessionStart(message, previousMode) {
     params: {
       ...params,
       _meta: {
-        ...stripLodySessionConfig(params._meta),
+        ...stripLodyMetaKey(params._meta, 'sessionConfig'),
         yoloMode: mapped.yolo_mode,
         autoMode: mapped.auto_mode,
       },
@@ -522,7 +424,10 @@ export class GrokAcpCompatibilityProxy {
   constructor({ deferSessionResponseUntilModelSnapshot = false } = {}) {
     this.subagents = new GrokSubagentEvents();
     this.sessions = new Map();
-    this.planReviews = new GrokPlanReviewBridge();
+    this.interactions = new GrokClientInteractionManager(contract);
+    this.sessionEvents = new GrokSessionEvents(contract, {
+      hasPendingInteraction: (sessionId) => this.interactions.hasPending(sessionId),
+    });
     this.clientCapabilities = {};
     this.pending = new Map();
     this.pendingSessionResponses = new Map();
@@ -669,12 +574,7 @@ export class GrokAcpCompatibilityProxy {
         ...(models ? { models } : {}),
         ...(Object.keys(modelReasoningEfforts).length > 0
           ? {
-              _meta: {
-                ...(message.result?._meta ?? {}),
-                lody: {
-                  modelReasoningEfforts,
-                },
-              },
+              _meta: mergeLodyMeta(message.result?._meta, { modelReasoningEfforts }),
             }
           : {}),
         configOptions: this.configOptions(state),
@@ -726,17 +626,7 @@ export class GrokAcpCompatibilityProxy {
       if (pendingSessionIds.has(sessionId)) continue;
       const state = this.sessions.get(sessionId);
       if (!state) continue;
-      toClient.push({
-        jsonrpc: '2.0',
-        method: 'session/update',
-        params: {
-          sessionId,
-          update: {
-            sessionUpdate: 'config_option_update',
-            configOptions: this.configOptions(state),
-          },
-        },
-      });
+      toClient.push(configOptionUpdate(sessionId, this.configOptions(state)));
     }
     return {
       toRuntime: [],
@@ -785,14 +675,79 @@ export class GrokAcpCompatibilityProxy {
     return lodyNotification(LODY_EXTENSION_METHODS.sessionUsageUpdate, update);
   }
 
+  ownsSession(sessionId, { includePendingAttach = false } = {}) {
+    if (typeof sessionId !== 'string' || !sessionId) return false;
+    if (this.sessions.has(sessionId)) return true;
+    if (!includePendingAttach) return false;
+    for (const pending of this.pending.values()) {
+      if (
+        pending.kind === 'session' &&
+        pending.sessionId === sessionId &&
+        ['session/load', 'session/resume'].includes(pending.method)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  permissionModeForSession(sessionId) {
+    const state = this.sessions.get(sessionId);
+    return state ? this.permissionModes.get(state.clientIdentifier) : undefined;
+  }
+
+  cancelSession(sessionId, message) {
+    const cancelled = this.interactions.cancelSession(sessionId);
+    const activityUpdates = cancelled.changed ? this.sessionEvents.syncActivity(sessionId) : [];
+    return {
+      toRuntime: [...cancelled.toRuntime, message],
+      toClient: [...cancelled.toClient, ...activityUpdates],
+    };
+  }
+
+  cleanupSession(sessionId) {
+    if (typeof sessionId !== 'string' || !sessionId) {
+      return { toRuntime: [], toClient: [], settledSessionResponseIds: [] };
+    }
+    this.sessions.delete(sessionId);
+    this.clientVisibleSessions.delete(sessionId);
+    this.forks.cleanupSession(sessionId);
+    this.subagents.cleanupRoot(sessionId);
+    const settledSessionResponseIds = [];
+    for (const [id, pending] of this.pendingSessionResponses) {
+      if (pending.sessionId === sessionId) {
+        this.pendingSessionResponses.delete(id);
+        settledSessionResponseIds.push(id);
+      }
+    }
+    const cancelled = this.interactions.cancelSession(sessionId);
+    const eventCleanup = this.sessionEvents.cleanupSession(sessionId);
+    return {
+      toRuntime: cancelled.toRuntime,
+      toClient: [...cancelled.toClient, ...eventCleanup],
+      settledSessionResponseIds,
+    };
+  }
+
   handleClient(message) {
     if (!message || typeof message !== 'object') return { toRuntime: [message], toClient: [] };
-    const planResponse = this.planReviews.response(message);
-    if (planResponse) return planResponse;
+    const interactionReply = this.interactions.handleClientResponse(message);
+    if (interactionReply) {
+      const activityUpdates = this.sessionEvents.syncActivity(interactionReply.sessionId);
+      return {
+        toRuntime: interactionReply.toRuntime,
+        toClient: [...interactionReply.toClient, ...activityUpdates],
+      };
+    }
     const params = message.params ?? {};
     if (message.method === 'session/cancel') {
-      const cancelled = this.planReviews.cancel(params.sessionId);
-      return { toRuntime: [...cancelled.toRuntime, message], toClient: cancelled.toClient };
+      return this.cancelSession(params.sessionId, message);
+    }
+    if (message.method === 'session/close') {
+      if (message.id !== undefined && typeof params.sessionId === 'string') {
+        this.pending.set(message.id, { kind: 'close', sessionId: params.sessionId });
+      }
+      return { toRuntime: [message], toClient: [] };
     }
     if (message.method === 'initialize' && message.id !== undefined) {
       const translated = translateInitialize(message);
@@ -848,7 +803,7 @@ export class GrokAcpCompatibilityProxy {
       message.method === 'session/load' ||
       message.method === 'session/resume'
     ) {
-      this.forks.turnBySession.delete(params.sessionId);
+      this.forks.clearTurn(params.sessionId);
       const clientIdentifier = params._meta?.clientIdentifier;
       const translated = translateSessionStart(message, this.permissionModes.get(clientIdentifier));
       if (translated.permissionMode && typeof clientIdentifier === 'string') {
@@ -868,14 +823,18 @@ export class GrokAcpCompatibilityProxy {
       };
     }
     if (message.method === 'session/prompt') {
-      this.forks.turnBySession.delete(params.sessionId);
+      const translatedGoal = this.sessionEvents.translatePrompt(message);
+      if (translatedGoal.error) {
+        return { toRuntime: [], toClient: [translatedGoal.error] };
+      }
+      this.forks.clearTurn(params.sessionId);
       if (message.id !== undefined) {
         this.pending.set(message.id, {
           kind: 'prompt',
           sessionId: params.sessionId,
         });
       }
-      return { toRuntime: [message], toClient: [] };
+      return { toRuntime: [translatedGoal.message], toClient: [] };
     }
     if (message.method !== 'session/set_config_option') {
       return { toRuntime: [message], toClient: [] };
@@ -1016,7 +975,9 @@ export class GrokAcpCompatibilityProxy {
     }
 
     if (pending.kind === 'context') {
-      if (message.error) return { toRuntime: [], toClient: [] };
+      if (message.error || !this.sessions.has(pending.sessionId)) {
+        return { toRuntime: [], toClient: [] };
+      }
       const sessionInfo = unwrapExtensionResult(message.result);
       const contextNotification = contextUsageNotification(pending.sessionId, sessionInfo?.context);
       return {
@@ -1072,7 +1033,25 @@ export class GrokAcpCompatibilityProxy {
       };
     }
 
+    if (pending.kind === 'close') {
+      if (message.error) return { toRuntime: [], toClient: [message] };
+      const cleaned = this.cleanupSession(pending.sessionId);
+      return {
+        toRuntime: cleaned.toRuntime,
+        toClient: [...cleaned.toClient, message],
+        ...(cleaned.settledSessionResponseIds.length > 0
+          ? { settledSessionResponseIds: cleaned.settledSessionResponseIds }
+          : {}),
+      };
+    }
+
     if (message.error) {
+      if (pending.kind === 'prompt') {
+        const prefix = this.sessionEvents.onPromptSettled(pending.sessionId, message.error);
+        if (prefix.length > 0) {
+          return { toRuntime: [], toClient: [...prefix, message] };
+        }
+      }
       if (pending.forkSessionId) {
         message = {
           ...message,
@@ -1126,12 +1105,13 @@ export class GrokAcpCompatibilityProxy {
     if (pending.kind === 'prompt') {
       const state = this.sessions.get(pending.sessionId);
       if (!state) return { toRuntime: [], toClient: [message] };
+      const retryUpdates = this.sessionEvents.onPromptSettled(pending.sessionId);
       const meta = message.result?._meta;
       const promptId = meta?.promptId ?? meta?.requestId;
       const usage = this.usageForPrompt(state, promptId, meta?.usage);
       return {
         toRuntime: this.usageRefreshRequestsForPrompt(state, promptId),
-        toClient: usage ? [message, usage] : [message],
+        toClient: usage ? [...retryUpdates, message, usage] : [...retryUpdates, message],
       };
     }
 
@@ -1157,94 +1137,83 @@ export class GrokAcpCompatibilityProxy {
     };
   }
 
+  /**
+   * Runtime notification & reverse-request pipeline.
+   *
+   * Ordering invariants:
+   * 1. Process-level notifications (`sessions/changed`, `models/update`) run before
+   *    per-session routing because they carry no single `params.sessionId`.
+   * 2. `forks.update` runs before session-event translation so live user echoes
+   *    are consumed and `turnId` metadata is attached to downstream updates.
+   * 3. `sessionEvents.handleOwnedUpdate` translates tasks, goals, compaction/retry,
+   *    and title provenance for owned sessions (including pending load/resume replay).
+   * 4. `subagents.handle` runs BEFORE `interactions.handleReverseRequest` so child
+   *    `session/request_permission` requests rewritten to `child.root` inherit the
+   *    root session's YOLO policy and client-interaction tracking.
+   */
   handleRuntimeMethod(message) {
-    message = this.forks.update(message);
-    if (!message) return { toRuntime: [], toClient: [] };
-    const scheduleSessionId = message.params?.sessionId;
-    const ownsScheduleSession = this.sessions.has(scheduleSessionId) ||
-      (typeof scheduleSessionId === 'string' && [...this.pending.values()].some(
-        (pending) => pending.kind === 'session' && pending.sessionId === scheduleSessionId &&
-          ['session/load', 'session/resume'].includes(pending.method)
-      ));
-    if (ownsScheduleSession) {
-      message = scheduledTaskUpdate(message);
-      if (!message) return { toRuntime: [], toClient: [] };
-    }
-    if (supportsLodySubagentEvents(this.clientCapabilities)) {
-      const normalized = this.subagents.handle(message, this.sessions);
-      if (normalized?.length === 1 && normalized[0].method === 'session/request_permission') message = normalized[0];
-      else if (normalized !== null) return { toRuntime: [], toClient: normalized };
-    }
-    const passthrough = { toRuntime: [], toClient: [message] };
     const logicalMethod = logicalExtensionMethod(message.method);
-    if (logicalMethod === contract.planApprovalRequest) {
-      return this.planReviews.start(message, this.sessions, this.clientCapabilities);
+    if (logicalMethod === contract.sessionsChangedNotification) {
+      return {
+        toRuntime: [],
+        toClient: this.sessionEvents.handleSessionsChanged(
+          message.params,
+          (id) => this.sessions.has(id)
+        ),
+      };
     }
     if (logicalMethod === contract.modelsUpdateNotification) {
       return this.handleModelSnapshot(message);
     }
+
+    message = this.forks.update(message);
+    if (!message) return { toRuntime: [], toClient: [] };
+
+    let prefixToClient = [];
+    let suffixToClient = [];
+    const targetSessionId = message.params?.sessionId;
+    if (this.ownsSession(targetSessionId, { includePendingAttach: true })) {
+      const eventResult = this.sessionEvents.handleOwnedUpdate(message, logicalMethod, {
+        ownsLiveSession: this.sessions.has(targetSessionId),
+      });
+      if (eventResult.handled) return { toRuntime: [], toClient: eventResult.toClient };
+      message = eventResult.message;
+      prefixToClient = eventResult.prefixToClient;
+      suffixToClient = eventResult.suffixToClient;
+    }
+
+    if (supportsLodySubagentEvents(this.clientCapabilities)) {
+      const normalized = this.subagents.handle(message, this.sessions);
+      if (normalized?.length === 1 && normalized[0].method === 'session/request_permission') {
+        message = normalized[0];
+      } else if (normalized !== null) {
+        return { toRuntime: [], toClient: [...prefixToClient, ...normalized, ...suffixToClient] };
+      }
+    }
+
+    const interaction = this.interactions.handleReverseRequest(message, {
+      sessions: this.sessions,
+      capabilities: this.clientCapabilities,
+      permissionModeForSession: (id) => this.permissionModeForSession(id),
+    });
+    if (interaction) {
+      const activityUpdates = interaction.sessionId
+        ? this.sessionEvents.syncActivity(interaction.sessionId)
+        : [];
+      return {
+        toRuntime: interaction.toRuntime,
+        toClient: [...prefixToClient, ...activityUpdates, ...interaction.toClient, ...suffixToClient],
+      };
+    }
+
+    const passthrough = {
+      toRuntime: [],
+      toClient: [...prefixToClient, message, ...suffixToClient],
+    };
     const sessionId = message.params?.sessionId;
     const update = message.params?.update;
     const state = this.sessions.get(sessionId);
     if (!state) return passthrough;
-
-    // The official runtime owns these titles but does not distinguish generated
-    // names from manual renames. Match Core's explicit-name semantics; never
-    // upgrade an upstream source tag (especially fallback/unset).
-    if (
-      message.method === 'session/update' &&
-      update?.sessionUpdate === 'session_info_update' &&
-      typeof update.title === 'string' &&
-      update.title.trim() &&
-      !Object.hasOwn(update._meta?.lody ?? {}, 'titleSource')
-    ) {
-      return {
-        toRuntime: [],
-        toClient: [{
-          ...message,
-          params: {
-            ...message.params,
-            update: {
-              ...update,
-              _meta: {
-                ...update._meta,
-                lody: { ...update._meta?.lody, titleSource: 'explicit' },
-              },
-            },
-          },
-        }],
-      };
-    }
-
-    // YOLO is also a client-side policy in Grok. Resolve native permission
-    // requests here so clients never briefly render an unanswered request.
-    // Prefer a one-shot grant, but honor YOLO when only AllowAlways is offered.
-    if (
-      message.method === 'session/request_permission' &&
-      message.id !== undefined &&
-      this.permissionModes.get(state.clientIdentifier) === 'always-approve' &&
-      !message.params?._meta?.lody?.elicitation &&
-      message.params?.toolCall?.kind !== 'switch_mode' &&
-      Array.isArray(message.params?.options)
-    ) {
-      const options = message.params.options;
-      const isSelectable = (option) => typeof option?.optionId === 'string';
-      const allow =
-        options.find((option) => isSelectable(option) && option.kind === 'allow_once') ??
-        options.find((option) => isSelectable(option) && option.kind === 'allow_always');
-      if (allow) {
-        return {
-          toRuntime: [
-            {
-              jsonrpc: '2.0',
-              id: message.id,
-              result: { outcome: { outcome: 'selected', optionId: allow.optionId } },
-            },
-          ],
-          toClient: [],
-        };
-      }
-    }
 
     if (
       logicalMethod === contract.sessionUpdateNotification &&
@@ -1255,7 +1224,9 @@ export class GrokAcpCompatibilityProxy {
       const usage = this.usageForPrompt(state, promptId, update.usage);
       return {
         toRuntime: this.usageRefreshRequestsForPrompt(state, promptId),
-        toClient: usage ? [message, usage] : [message],
+        toClient: usage
+          ? [...prefixToClient, message, usage, ...suffixToClient]
+          : passthrough.toClient,
       };
     }
 
@@ -1285,20 +1256,7 @@ export class GrokAcpCompatibilityProxy {
       state.interactionMode = interactionMode;
       return {
         toRuntime: [],
-        toClient: [
-          message,
-          {
-            jsonrpc: '2.0',
-            method: 'session/update',
-            params: {
-              sessionId,
-              update: {
-                sessionUpdate: 'config_option_update',
-                configOptions: this.configOptions(state),
-              },
-            },
-          },
-        ],
+        toClient: [message, configOptionUpdate(sessionId, this.configOptions(state))],
       };
     }
 
@@ -1327,19 +1285,7 @@ export class GrokAcpCompatibilityProxy {
       // legacy sessions receive the state change as a standard config update.
       return {
         toRuntime: [this.internalRequest('context', sessionId)],
-        toClient: [
-          {
-            jsonrpc: '2.0',
-            method: 'session/update',
-            params: {
-              sessionId,
-              update: {
-                sessionUpdate: 'config_option_update',
-                configOptions: this.configOptions(state),
-              },
-            },
-          },
-        ],
+        toClient: [configOptionUpdate(sessionId, this.configOptions(state))],
       };
     }
 

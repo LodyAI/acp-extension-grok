@@ -1,4 +1,5 @@
 import runtimeManifest from '../runtime-manifest.json' with { type: 'json' };
+import { errorResponse, mergeLodyMeta } from './wire.js';
 
 // Core's turn id is opaque to the host. Keep the native, zero-based prompt
 // boundary in it so another adapter process can fork a persisted source.
@@ -20,13 +21,21 @@ function targetIndex(meta) {
 }
 
 function forkError(id, message, code = -32602) {
-  return { toRuntime: [], toClient: [{ jsonrpc: '2.0', id, error: { code, message } }] };
+  return { toRuntime: [], toClient: [errorResponse(id, message, code)] };
 }
 
 export class GrokSessionForkBridge {
   constructor(request) {
     this.request = request;
     this.turnBySession = new Map();
+  }
+
+  clearTurn(sessionId) {
+    this.turnBySession.delete(sessionId);
+  }
+
+  cleanupSession(sessionId) {
+    this.turnBySession.delete(sessionId);
   }
 
   start(message) {
@@ -160,7 +169,7 @@ export class GrokSessionForkBridge {
         ...message.params,
         update: {
           ...update,
-          _meta: { ...update._meta, lody: { ...update._meta?.lody, turnId } },
+          _meta: mergeLodyMeta(update._meta, { turnId }),
         },
       },
     };
