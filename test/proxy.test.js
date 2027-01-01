@@ -199,10 +199,13 @@ test('restoring schedule replay is translated before the session response, witho
   }
 });
 
-test('maps only canonical Grok scheduler identities without rewriting interval inputs or failures', () => {
+test('maps only canonical Grok tool identities without rewriting inputs or failures', () => {
   const { proxy } = readyProxy();
   for (const [name, canonical] of [
-    ['scheduler_create', 'CronCreate'], ['scheduler_delete', 'CronDelete'], ['scheduler_list', 'CronList'],
+    ['scheduler_create', 'CronCreate'],
+    ['scheduler_delete', 'CronDelete'],
+    ['scheduler_list', 'CronList'],
+    ['image_gen', 'ImageGeneration'],
   ]) {
     for (const sessionUpdate of ['tool_call', 'tool_call_update']) {
       const message = {
@@ -2273,7 +2276,7 @@ test('publishes a standard plan and explicit decision without changing Always Ap
       .currentValue,
     'always-approve'
   );
-  assert.equal(proxy.planReviews.pending.size, 0);
+  assert.equal(proxy.interactions.pending.size, 0);
 });
 
 test('uses Core form metadata for revision feedback and restores the native response envelope', () => {
@@ -2297,7 +2300,7 @@ test('uses Core form metadata for revision feedback and restores the native resp
     result: { result: { outcome: 'cancelled', feedback: 'Cover recovery too' } },
   });
   assert.equal(reply.toClient.length, 2);
-  assert.equal(proxy.planReviews.pending.size, 0);
+  assert.equal(proxy.interactions.pending.size, 0);
 });
 
 test('supports clients without plan updates or form elicitation', () => {
@@ -2367,7 +2370,7 @@ test('session cancellation resolves pending plan decisions and keeps other sessi
     cancel,
   ]);
   assert.deepEqual(planAnswer(proxy, 'approve', 18).toRuntime[0].result, { outcome: 'approved' });
-  assert.equal(proxy.planReviews.pending.size, 0);
+  assert.equal(proxy.interactions.pending.size, 0);
 });
 
 test('reverse plan request ids do not consume client requests or native responses with the same id', () => {
@@ -2525,7 +2528,18 @@ test('fork capabilities preserve native capabilities and publish Core v1', () =>
     fork: {},
   });
   assert.deepEqual(result.agentCapabilities._meta.lody.forkAtTurn, { version: 1 });
-  assert.deepEqual(result.agentCapabilities._meta.lody.tasks, { version: 1, scheduled: true });
+  assert.deepEqual(result.agentCapabilities._meta.lody.tasks, {
+    version: 1,
+    scheduled: true,
+    background: true,
+  });
+  assert.deepEqual(result.agentCapabilities._meta.lody.compaction, { version: 1 });
+  assert.deepEqual(result.agentCapabilities._meta.lody.sessionActivity, { version: 1 });
+  assert.deepEqual(result.agentCapabilities._meta.lody.goal, {
+    version: 1,
+    actions: ['set', 'pause', 'resume', 'clear'],
+    promptActions: ['set', 'pause', 'resume', 'clear'],
+  });
   assert.equal(result.agentCapabilities._meta.vendor, true);
 });
 
@@ -2724,4 +2738,398 @@ test('a new prompt never inherits an earlier turn id before its own native bound
   assert.deepEqual(proxy.handleRuntime(phantom).toClient, []);
   output = proxy.handleRuntime(nativeTurn('parent', 5, { kind: 'tool_call' }));
   assert.equal(output.toClient[0].params.update._meta.lody.turnId, 'grok-prompt:5');
+});
+
+test('routes child permission via x.ai/requestingSessionId and blocks cross-root spoofing', () => {
+  const proxy = planReviewProxy({ _meta: { lody: { subagentEvents: { version: 1 } } } });
+  const runId = proxy.handleRuntime({
+    jsonrpc: '2.0',
+    method: '_x.ai/session_notification',
+    params: {
+      sessionId: 'grok-session',
+      update: {
+        sessionUpdate: 'subagent_spawned',
+        parent_session_id: 'grok-session',
+        child_session_id: 'child-122',
+        attempt_id: 'att-1',
+      },
+    },
+  }).toClient[0].params.runId;
+
+  const perm = proxy.handleRuntime({
+    jsonrpc: '2.0',
+    id: 55,
+    method: 'session/request_permission',
+    params: {
+      sessionId: 'grok-session',
+      toolCall: { toolCallId: 'tc-1', _meta: { 'x.ai/requestingSessionId': 'child-122' } },
+      options: [{ optionId: 'yes', name: 'Allow', kind: 'allow_once' }],
+    },
+  });
+  assert.deepEqual(perm.toClient[0].params._meta.lody, {
+    subagentRunId: runId,
+    subagentToolCallId: 'tc-1',
+  });
+  const mirrored = proxy.handleRuntime({
+    jsonrpc: '2.0',
+    method: 'session/update',
+    params: { sessionId: 'child-122', update: { sessionUpdate: 'tool_call_update', toolCallId: 'tc-1', status: 'completed' } },
+  });
+  assert.equal(mirrored.toClient[1].params.update.toolCallId, perm.toClient[0].params.toolCall.toolCallId);
+
+  const spoofed = {
+    jsonrpc: '2.0',
+    id: 56,
+    method: 'session/request_permission',
+    params: {
+      sessionId: 'foreign-root',
+      toolCall: { toolCallId: 'tc-spoof', _meta: { 'x.ai/requestingSessionId': 'child-122' } },
+      options: [],
+    },
+  };
+  assert.deepEqual(proxy.handleRuntime(spoofed).toClient, [spoofed]);
+});
+
+test('consumes session_summary_generated one-shot to tag only the matching generated title', () => {
+  const { proxy } = readyProxy();
+  assert.deepEqual(
+    proxy.handleRuntime({
+      jsonrpc: '2.0',
+      method: '_x.ai/session_notification',
+      params: {
+        sessionId: 'grok-session',
+        update: { sessionUpdate: 'session_summary_generated', session_summary: 'Fix auth bug' },
+      },
+    }),
+    { toRuntime: [], toClient: [] }
+  );
+  const titleUpdate = {
+    jsonrpc: '2.0',
+    method: 'session/update',
+    params: { sessionId: 'grok-session', update: { sessionUpdate: 'session_info_update', title: 'Fix auth bug' } },
+  };
+  assert.equal(proxy.handleRuntime(titleUpdate).toClient[0].params.update._meta.lody.titleSource, 'generated');
+  // Second identical title is no longer matched by the consumed summary.
+  assert.equal(proxy.handleRuntime(titleUpdate).toClient[0].params.update._meta.lody.titleSource, 'explicit');
+});
+
+test('background tasks deduplicate snapshots, resist replay/late monitor resurrection, and classify failures', () => {
+  const { proxy } = readyProxy();
+  const replayed = proxy.handleRuntime({
+    jsonrpc: '2.0',
+    method: '_x.ai/task_backgrounded',
+    params: {
+      sessionId: 'grok-session',
+      _meta: { isReplay: true },
+      update: { sessionUpdate: 'task_backgrounded', task_id: 'old', command: 'echo old' },
+    },
+  });
+  assert.equal(replayed.toClient.length, 1);
+  assert.equal(replayed.toClient[0].params.update._meta.lody.task.taskId, 'grok-bg:old');
+
+  const live = proxy.handleRuntime({
+    jsonrpc: '2.0',
+    method: '_x.ai/task_backgrounded',
+    params: {
+      sessionId: 'grok-session',
+      update: { sessionUpdate: 'task_backgrounded', task_id: 't1', description: 'Job 1' },
+    },
+  });
+  assert.equal(live.toClient[1].params.backgroundTaskCount, 1);
+  assert.deepEqual(
+    proxy.handleRuntime({
+      jsonrpc: '2.0',
+      method: '_x.ai/session_notification',
+      params: {
+        sessionId: 'grok-session',
+        update: { sessionUpdate: 'background_tasks', tasks: [{ task_id: 't1', description: 'Job 1', status: 'running' }] },
+      },
+    }).toClient,
+    []
+  );
+
+  const failed = proxy.handleRuntime({
+    jsonrpc: '2.0',
+    method: '_x.ai/task_completed',
+    params: {
+      sessionId: 'grok-session',
+      update: {
+        sessionUpdate: 'task_completed',
+        task_snapshot: { task_id: 't1', description: 'Job 1', exit_code: 2 },
+      },
+    },
+  });
+  assert.equal(failed.toClient[0].params.update._meta.lody.task.status, 'failed');
+  assert.equal(failed.toClient[0].params.update._meta.lody.task.error, 'Exited with code 2');
+  assert.equal(failed.toClient[1].params.backgroundTaskCount, 0);
+
+  // Late monitor_event after completion must not resurrect backgroundTaskCount.
+  const lateMon = proxy.handleRuntime({
+    jsonrpc: '2.0',
+    method: '_x.ai/monitor_event',
+    params: {
+      sessionId: 'grok-session',
+      update: { sessionUpdate: 'monitor_event', task_id: 't1', description: 'Job 1', event_text: 'late' },
+    },
+  });
+  assert.equal(lateMon.toClient.length, 1);
+});
+
+test('retry sequence reuses one toolCallId and closes cleanly on output or prompt error', () => {
+  const { proxy } = readyProxy();
+  const r1 = proxy.handleRuntime({
+    jsonrpc: '2.0',
+    method: '_x.ai/session_notification',
+    params: { sessionId: 'grok-session', update: { sessionUpdate: 'retry_state', type: 'retrying', attempt: 1, max_retries: 3, reason: '429' } },
+  });
+  const retryId = r1.toClient[0].params.update.toolCallId;
+  assert.equal(r1.toClient[0].params.update.sessionUpdate, 'tool_call');
+
+  const r2 = proxy.handleRuntime({
+    jsonrpc: '2.0',
+    method: '_x.ai/session_notification',
+    params: { sessionId: 'grok-session', update: { sessionUpdate: 'retry_state', type: 'retrying', attempt: 2, max_retries: 3, reason: '503' } },
+  });
+  assert.equal(r2.toClient[0].params.update.sessionUpdate, 'tool_call_update');
+  assert.equal(r2.toClient[0].params.update.toolCallId, retryId);
+
+  const recovered = proxy.handleRuntime({
+    jsonrpc: '2.0',
+    method: 'session/update',
+    params: { sessionId: 'grok-session', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ok' } } },
+  });
+  assert.equal(recovered.toClient[0].params.update.toolCallId, retryId);
+  assert.equal(recovered.toClient[0].params.update.status, 'completed');
+  assert.equal(recovered.toClient[1].params.update.sessionUpdate, 'agent_message_chunk');
+
+  // Prompt error closes active retry and prefixes compact_failed activity before JSON-RPC error.
+  proxy.handleClient({ jsonrpc: '2.0', id: 'c-err', method: 'session/prompt', params: { sessionId: 'grok-session', prompt: [] } });
+  proxy.handleRuntime({
+    jsonrpc: '2.0',
+    method: '_x.ai/session_notification',
+    params: { sessionId: 'grok-session', update: { sessionUpdate: 'retry_state', type: 'retrying', attempt: 1, max_retries: 2, reason: 'rate limit' } },
+  });
+  const errOut = proxy.handleRuntime({
+    jsonrpc: '2.0',
+    id: 'c-err',
+    error: { code: -32603, message: 'Internal error', data: { kind: 'compact_failed', message: 'too short' } },
+  });
+  assert.equal(errOut.toClient[0].params.update._meta.lody.activity.kind, 'retry');
+  assert.equal(errOut.toClient[0].params.update.status, 'failed');
+  assert.equal(errOut.toClient[1].params.update._meta.lody.activity.kind, 'context_compaction');
+  assert.equal(errOut.toClient[1].params.update.status, 'failed');
+  assert.equal(errOut.toClient[2].id, 'c-err');
+});
+
+test('sessionActivity tracks working/requires_action/YOLO/bg-subagents and session/close flushes pending state', () => {
+  const { proxy } = readyProxy();
+  const working = proxy.handleRuntime({
+    jsonrpc: '2.0',
+    method: '_x.ai/sessions/changed',
+    params: { upserted: [{ sessionId: 'grok-session', activity: 'working' }, { sessionId: 'foreign', activity: 'working' }], removed: [] },
+  });
+  assert.deepEqual(working.toClient, [
+    { jsonrpc: '2.0', method: '_lody/session/activity_update', params: { version: 1, sessionId: 'grok-session', state: 'running', backgroundTaskCount: 0 } },
+  ]);
+
+  const perm = proxy.handleRuntime({
+    jsonrpc: '2.0',
+    id: 90,
+    method: 'session/request_permission',
+    params: { sessionId: 'grok-session', toolCall: { toolCallId: 'tc-1' }, options: [{ optionId: 'yes', kind: 'allow_once' }] },
+  });
+  assert.equal(perm.toClient[0].params.state, 'requires_action');
+  assert.equal(
+    proxy.handleClient({ jsonrpc: '2.0', id: 90, result: { outcome: { outcome: 'selected', optionId: 'yes' } } }).toClient[0].params.state,
+    'running'
+  );
+
+  // YOLO auto-approval never flaps requires_action.
+  setPermission(proxy, 'always-approve');
+  const yolo = proxy.handleRuntime({
+    jsonrpc: '2.0',
+    id: 91,
+    method: 'session/request_permission',
+    params: { sessionId: 'grok-session', toolCall: { toolCallId: 'tc-2' }, options: [{ optionId: 'yes', kind: 'allow_once' }] },
+  });
+  assert.deepEqual(yolo.toClient, []);
+
+  // Background subagent increments and decrements count; replay does not mutate it.
+  const bgSubMsg = (isReplay) => ({
+    jsonrpc: '2.0',
+    method: 'session/update',
+    params: {
+      sessionId: 'grok-session',
+      ...(isReplay ? { _meta: { isReplay: true } } : {}),
+      update: {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'tc-sub',
+        status: 'completed',
+        content: [{ type: 'content', content: { type: 'text', text: 'Subagent started in background.\nsubagent_id: sub-1\n' } }],
+      },
+    },
+  });
+  assert.equal(proxy.handleRuntime(bgSubMsg(true)).toClient.length, 1);
+  assert.equal(proxy.handleRuntime(bgSubMsg(false)).toClient.at(-1).params.backgroundTaskCount, 1);
+  assert.equal(
+    proxy.handleRuntime({
+      jsonrpc: '2.0',
+      method: '_x.ai/session_notification',
+      params: { sessionId: 'grok-session', update: { sessionUpdate: 'subagent_finished', child_session_id: 'sub-1' } },
+    }).toClient.at(-1).params.backgroundTaskCount,
+    0
+  );
+
+  // Errored session/close keeps session intact.
+  proxy.handleClient({ jsonrpc: '2.0', id: 'close-err', method: 'session/close', params: { sessionId: 'grok-session' } });
+  proxy.handleRuntime({ jsonrpc: '2.0', id: 'close-err', error: { code: -32603, message: 'busy' } });
+  assert.equal(proxy.sessions.has('grok-session'), true);
+
+  // Successful session/close cancels pending plan review, flushes active retry, resets activity,
+  // drops late context responses, and preserves client-scoped permission policy.
+  proxy.handleRuntime(planRequest(99));
+  proxy.handleRuntime({
+    jsonrpc: '2.0',
+    method: '_x.ai/session_notification',
+    params: { sessionId: 'grok-session', update: { sessionUpdate: 'retry_state', type: 'retrying', attempt: 1, max_retries: 2, reason: '429' } },
+  });
+  const staleCtxReq = proxy.internalRequest('context', 'grok-session');
+  proxy.handleClient({ jsonrpc: '2.0', id: 'close-ok', method: 'session/close', params: { sessionId: 'grok-session' } });
+  const closed = proxy.handleRuntime({ jsonrpc: '2.0', id: 'close-ok', result: { _meta: { 'x.ai/closeOutcome': 'closed' } } });
+  assert.deepEqual(closed.toRuntime, [{ jsonrpc: '2.0', id: 99, result: { outcome: 'cancelled' } }]);
+  assert.ok(closed.toClient.some((m) => m.params?.update?._meta?.lody?.activity?.kind === 'retry' && m.params.update.status === 'failed'));
+  assert.ok(closed.toClient.some((m) => m.method === '_lody/session/activity_update' && m.params.state === 'idle' && m.params.backgroundTaskCount === 0));
+  assert.equal(closed.toClient.at(-1).id, 'close-ok');
+  assert.equal(proxy.sessions.has('grok-session'), false);
+  assert.equal(proxy.permissionModes.get(clientIdentifier), 'always-approve');
+  assert.deepEqual(proxy.handleRuntime({ jsonrpc: '2.0', id: staleCtxReq.id, result: { context: { used: 10, total: 100 } } }).toClient, []);
+});
+
+test('bridges _x.ai/ask_user_question with custom/note precedence, envelope preservation, validation, and passthrough', () => {
+  const proxy = planReviewProxy({
+    elicitation: { form: {} },
+    _meta: { lody: { elicitation: { version: 1, answerNotes: true } } },
+  });
+
+  // Malformed or unknown-session request fails closed with -32602.
+  const bad = proxy.handleRuntime({
+    jsonrpc: '2.0',
+    id: 41,
+    method: '_x.ai/ask_user_question',
+    params: { sessionId: 'grok-session', toolCallId: 'tc-bad', questions: [] },
+  });
+  assert.equal(bad.toClient.length, 0);
+  assert.equal(bad.toRuntime[0].error.code, -32602);
+
+  // Wrapped envelope, customAnswerFor override, and multiSelect + note formatting.
+  const ask = proxy.handleRuntime({
+    jsonrpc: '2.0',
+    id: 42,
+    method: '_x.ai/ask_user_question',
+    params: {
+      method: 'x.ai/ask_user_question',
+      params: {
+        sessionId: 'grok-session',
+        toolCallId: 'tc-42',
+        questions: [
+          { question: 'Env?', options: [{ label: 'Dev' }], multiSelect: false },
+          { question: 'Flags?', options: [{ label: 'A' }, { label: 'B' }], multiSelect: true },
+        ],
+      },
+    },
+  });
+  assert.equal(ask.toClient[0].method, 'elicitation/create');
+  const answered = proxy.handleClient({
+    jsonrpc: '2.0',
+    id: 42,
+    result: { action: 'accept', content: { q0: 'Dev', q0__custom: 'Stage', q0__note: 'eu', q1: ['A', 'B'], q1__note: 'fast' } },
+  });
+  assert.deepEqual(answered.toRuntime, [
+    {
+      jsonrpc: '2.0',
+      id: 42,
+      result: { result: { outcome: 'accepted', answers: { 'Env?': 'Stage (eu)', 'Flags?': ['A', 'B', 'Note: fast'] } } },
+    },
+  ]);
+
+  // session/cancel cancels pending question.
+  proxy.handleRuntime({
+    jsonrpc: '2.0',
+    id: 44,
+    method: '_x.ai/ask_user_question',
+    params: { sessionId: 'grok-session', toolCallId: 'tc-44', questions: [{ question: 'Wait?', options: [] }] },
+  });
+  assert.deepEqual(
+    proxy.handleClient({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: 'grok-session' } }).toRuntime[0],
+    { jsonrpc: '2.0', id: 44, result: { outcome: 'cancelled' } }
+  );
+
+  // Clients without elicitation.form receive native request untouched.
+  const { proxy: legacy } = readyProxy();
+  const nativeAsk = {
+    jsonrpc: '2.0',
+    id: 45,
+    method: '_x.ai/ask_user_question',
+    params: { sessionId: 'grok-session', toolCallId: 'tc-45', questions: [{ question: 'Legacy?', options: [] }] },
+  };
+  assert.deepEqual(legacy.handleRuntime(nativeAsk).toClient, [nativeAsk]);
+});
+
+test('bridges goalControl prompt metadata and normalizes goal_updated statuses', () => {
+  const { proxy } = readyProxy();
+  const setOut = proxy.handleClient({
+    jsonrpc: '2.0',
+    id: 'goal-1',
+    method: 'session/prompt',
+    params: {
+      sessionId: 'grok-session',
+      prompt: [],
+      _meta: { vendor: true, lody: { keep: 1, goalControl: { version: 1, action: 'set', objective: '  Ship tests  ' } } },
+    },
+  });
+  assert.deepEqual(setOut.toRuntime[0].params.prompt, [{ type: 'text', text: '/goal Ship tests' }]);
+  assert.deepEqual(setOut.toRuntime[0].params._meta, { vendor: true, lody: { keep: 1 } });
+
+  const badGoal = proxy.handleClient({
+    jsonrpc: '2.0',
+    id: 'goal-bad',
+    method: 'session/prompt',
+    params: { sessionId: 'grok-session', prompt: [], _meta: { lody: { goalControl: { version: 1, action: 'set', objective: '   ' } } } },
+  });
+  assert.equal(badGoal.toRuntime.length, 0);
+  assert.equal(badGoal.toClient[0].error.code, -32602);
+
+  const paused = proxy.handleRuntime({
+    jsonrpc: '2.0',
+    method: '_x.ai/session_notification',
+    params: {
+      sessionId: 'grok-session',
+      update: {
+        sessionUpdate: 'goal_updated',
+        goal_id: 'g-1',
+        objective: 'Ship tests',
+        status: 'infra_paused',
+        last_event: 'goal_paused',
+        last_event_detail: 'planner',
+        tokens_used: 1200,
+        elapsed_ms: 4200,
+        total_worker_rounds: 2,
+      },
+    },
+  });
+  assert.deepEqual(paused.toClient[0].params.update._meta.lody.goal, {
+    objective: 'Ship tests',
+    status: 'paused',
+    iterations: 2,
+    lastReason: 'goal_paused: planner',
+    tokensUsed: 1200,
+    timeUsedSeconds: 4,
+  });
+
+  const cleared = proxy.handleRuntime({
+    jsonrpc: '2.0',
+    method: '_x.ai/session_notification',
+    params: { sessionId: 'grok-session', update: { sessionUpdate: 'goal_updated', goal_id: '', objective: '', status: 'cleared' } },
+  });
+  assert.equal(cleared.toClient[0].params.update._meta.lody.goal, null);
 });
